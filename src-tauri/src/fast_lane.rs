@@ -16,7 +16,9 @@ pub struct RoomVad {
 
 impl RoomVad {
     pub fn new() -> Self {
-        let audible = (340.0_f32 / 32768.0).powi(2);
+        // Tuned for quiet laptop digital mic arrays (Intel SST avg floor ~0.0018 RMS):
+        // audible = 110/32768 (~0.00336 RMS) adapts upward via 5th-percentile floor.
+        let audible = (110.0_f32 / 32768.0).powi(2);
         Self {
             levels: VecDeque::with_capacity(152),
             floor: 0.0,
@@ -65,6 +67,10 @@ pub enum FastCommand {
     Open { target: String },
     FocusWindow { query: String },
     CloseWindow { query: String },
+    SnapWindow { query: String, side: String },
+    MinimizeWindow { query: String },
+    MaximizeWindow { query: String },
+    SaveScreenshot,
     Scroll { dy: i32 },
     Volume { direction: String },
     Press { chord: String },
@@ -203,16 +209,47 @@ pub fn parse_fast_command(input: &str) -> Option<FastCommand> {
         }
     }
 
-    // Scroll fast lane
+    // Jiwa-style instant screenshot ("take screenshot", "screenshot lo")
     if matches!(
         lower.as_str(),
-        "scroll down" | "go down" | "page down" | "scroll down a bit"
+        "screenshot" | "take screenshot" | "take a screenshot" | "save screenshot" | "screenshot lo" | "capture screen"
+    ) {
+        return Some(FastCommand::SaveScreenshot);
+    }
+
+    // Jiwa-style snap window left/right (English + Hinglish)
+    if let Some(cap) = Regex::new(r"(?i)^(?:snap|move|put|dock)\s+(.+?)\s+(?:to\s+(?:the\s+)?)?(left|right)(?:\s+side|\s+half)?$").unwrap().captures(&lower) {
+        let target = normalize_alias(cap.get(1)?.as_str());
+        let side = cap.get(2)?.as_str().to_lowercase();
+        let target = if matches!(target.as_str(), "this" | "this window" | "current" | "active window" | "it") {
+            "active".to_string()
+        } else {
+            target
+        };
+        return Some(FastCommand::SnapWindow { query: target, side });
+    }
+    if let Some(cap) = Regex::new(r"(?i)^(.+?)\s+(left|right)(?:\s+side)?\s+(?:laga\s*do|lagao|kar\s*do|rakho|rakh\s*do)$").unwrap().captures(&lower) {
+        let raw_t = cap.get(1)?.as_str().trim().trim_end_matches(" ko").trim();
+        let target = normalize_alias(raw_t);
+        let side = cap.get(2)?.as_str().to_lowercase();
+        let target = if matches!(target.as_str(), "isko" | "ise" | "ye window" | "yeh window" | "this") {
+            "active".to_string()
+        } else {
+            target
+        };
+        return Some(FastCommand::SnapWindow { query: target, side });
+    }
+
+    // Scroll fast lane (English + Hinglish)
+    if matches!(
+        lower.as_str(),
+        "scroll down" | "go down" | "page down" | "scroll down a bit" | "neeche scroll karo" | "scroll neeche" | "niche scroll karo"
     ) {
         return Some(FastCommand::Scroll { dy: 480 });
     }
     if matches!(
         lower.as_str(),
-        "scroll up" | "go up" | "page up" | "scroll up a bit"
+        "scroll up" | "go up" | "page up" | "scroll up a bit" | "upar scroll karo" | "scroll upar"
     ) {
         return Some(FastCommand::Scroll { dy: -480 });
     }
@@ -227,19 +264,19 @@ pub fn parse_fast_command(input: &str) -> Option<FastCommand> {
         });
     }
 
-    // Volume fast lane
+    // Volume fast lane (English + Hinglish)
     match lower.as_str() {
-        "volume up" | "louder" | "turn up the volume" | "increase volume" => {
+        "volume up" | "louder" | "turn up the volume" | "increase volume" | "aawaz badhao" | "awaz badhao" => {
             return Some(FastCommand::Volume {
                 direction: "up".to_string(),
             });
         }
-        "volume down" | "quieter" | "turn down the volume" | "decrease volume" => {
+        "volume down" | "quieter" | "turn down the volume" | "decrease volume" | "aawaz kam karo" | "awaz kam karo" => {
             return Some(FastCommand::Volume {
                 direction: "down".to_string(),
             });
         }
-        "mute" | "unmute" | "toggle mute" | "mute volume" => {
+        "mute" | "unmute" | "toggle mute" | "mute volume" | "mute karo" => {
             return Some(FastCommand::Volume {
                 direction: "mute".to_string(),
             });
@@ -405,6 +442,17 @@ pub fn parse_fast_command(input: &str) -> Option<FastCommand> {
 /// Returns an empty `Vec` unless EVERY clause resolves cleanly to a fast-lane action.
 pub fn parse_fast_commands(input: &str) -> Vec<FastCommand> {
     let trimmed = input.trim();
+    // Jiwa-style side-by-side arrangement: "chrome and notepad side by side" / "chrome aur notepad side by side laga do"
+    let sbs_re = Regex::new(r"(?i)^(?:put\s+)?([a-z0-9 ._-]+?)\s+(?:and|aur)\s+([a-z0-9 ._-]+?)\s+side[\s-]by[\s-]side(?:\s+(?:laga\s*do|lagao|rakho))?$").unwrap();
+    if let Some(cap) = sbs_re.captures(trimmed) {
+        let a = normalize_alias(cap.get(1).unwrap().as_str());
+        let b = normalize_alias(cap.get(2).unwrap().as_str());
+        return vec![
+            FastCommand::SnapWindow { query: a, side: "left".to_string() },
+            FastCommand::SnapWindow { query: b, side: "right".to_string() },
+        ];
+    }
+
     // Split compound commands FIRST so greedy regexes can't swallow `" and "`.
     let split_re = regex::Regex::new(r"(?i)\s+(?:and\s+then|and|,?\s+then)\s+").unwrap();
     let parts: Vec<&str> = split_re
@@ -464,5 +512,20 @@ mod tests {
         assert_eq!(cmd, FastCommand::Open { target: "https://www.google.com/search?q=class+10th+Lite".to_string() });
         let yt = parse_fast_command("search youtube for class 10th lite").unwrap();
         assert_eq!(yt, FastCommand::Open { target: "https://www.youtube.com/results?search_query=class+10th+lite".to_string() });
+    }
+
+    #[test]
+    fn jiwa_snap_screenshot_and_hinglish_work() {
+        assert_eq!(parse_fast_command("screenshot lo"), Some(FastCommand::SaveScreenshot));
+        assert_eq!(parse_fast_command("neeche scroll karo"), Some(FastCommand::Scroll { dy: 480 }));
+        assert_eq!(parse_fast_command("aawaz badhao"), Some(FastCommand::Volume { direction: "up".to_string() }));
+        assert_eq!(
+            parse_fast_command("snap chrome left"),
+            Some(FastCommand::SnapWindow { query: "chrome".to_string(), side: "left".to_string() })
+        );
+        let sbs = parse_fast_commands("chrome aur notepad side by side laga do");
+        assert_eq!(sbs.len(), 2);
+        assert_eq!(sbs[0], FastCommand::SnapWindow { query: "chrome".to_string(), side: "left".to_string() });
+        assert_eq!(sbs[1], FastCommand::SnapWindow { query: "notepad".to_string(), side: "right".to_string() });
     }
 }

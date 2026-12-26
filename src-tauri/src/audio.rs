@@ -14,9 +14,9 @@ use tauri::{AppHandle, Emitter};
 
 const TARGET_RATE: u32 = 16_000;
 const PRE_ROLL_SAMPLES: usize = 4_800; // 300ms @ 16kHz
-const MIN_VOICE_SAMPLES: usize = 5_120; // 320ms @ 16kHz
-const MAX_VOICE_SAMPLES: usize = 128_000; // 8s @ 16kHz (snappy, prevents long hangs)
-const END_SILENCE_MS: u64 = 550;
+const MIN_VOICE_SAMPLES: usize = 4_800; // 300ms @ 16kHz
+const MAX_VOICE_SAMPLES: usize = 128_000; // 8s @ 16kHz
+const END_SILENCE_MS: u64 = 650;
 
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
@@ -67,8 +67,16 @@ fn pick_input_device(preferred: &str) -> Option<(cpal::Device, String)> {
     None
 }
 
-/// Encodes mono 16kHz `i16` PCM samples directly into an in-memory WAV buffer.
+/// Encodes mono 16kHz `i16` PCM samples directly into an in-memory WAV buffer,
+/// applying gentle peak normalization (up to 16x gain) so quiet laptop digital
+/// microphones transcribe accurately in Gemini.
 pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let peak = samples.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0) as f32;
+    let gain = if peak > 80.0 {
+        (22_000.0 / peak).clamp(1.0, 16.0)
+    } else {
+        1.0
+    };
     let data_bytes = (samples.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
     wav.extend_from_slice(b"RIFF");
@@ -85,7 +93,8 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
     for &s in samples {
-        wav.extend_from_slice(&s.to_le_bytes());
+        let boosted = (s as f32 * gain).clamp(-32768.0, 32767.0) as i16;
+        wav.extend_from_slice(&boosted.to_le_bytes());
     }
     wav
 }
@@ -221,8 +230,16 @@ fn handle_mono_block(
 
     let forced_flush = state.voice_force_flush.swap(false, Ordering::SeqCst);
     let explicit_listen = state.voice_listening.load(Ordering::Relaxed);
-    let continuous = state.settings.lock().unwrap().continuous_voice;
+    let (continuous, is_offline) = {
+        let s = state.settings.lock().unwrap();
+        (s.continuous_voice, s.execution_mode == crate::state::ExecutionMode::Offline)
+    };
     let agent_busy = state.running.load(Ordering::Relaxed);
+
+    // Don't spam STT errors in agent.log while in Offline mode.
+    if is_offline && !explicit_listen {
+        return;
+    }
 
     let mut ready_samples: Option<Vec<i16>> = None;
     let mut emit_level: Option<(f32, bool)> = None;
@@ -321,7 +338,13 @@ pub fn start_audio_monitor(app: AppHandle, state: Arc<AppState>) {
                 continue;
             };
             *state.active_mic_name.lock().unwrap() = dev_name.clone();
-            tracing::info!("Mic stream active: {} ({}Hz, {}ch, {:?})", dev_name, config.sample_rate().0, config.channels(), config.sample_format());
+            append_voice_trace(&format!(
+                "mic_active name=\"{}\" rate={} ch={} fmt={:?}",
+                dev_name,
+                config.sample_rate().0,
+                config.channels(),
+                config.sample_format()
+            ));
 
             let channels = config.channels().max(1) as usize;
             let src_rate = config.sample_rate().0;
@@ -442,5 +465,70 @@ mod tests {
         let stt = transcribe_audio_wav(&state, &settings, &b64).await;
         println!("SILENCE_STT={:?}", stt);
         assert!(matches!(stt, Ok(None)), "Expected Ok(None) for silence, got {:?}", stt);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_mic_rms_probe() {
+        let preferred = crate::state::AppSettings::load().mic_device;
+        let (dev, name) = pick_input_device(&preferred).expect("No mic");
+        let cfg = dev.default_input_config().expect("No input config");
+        println!("PROBE_MIC={} rate={} ch={} fmt={:?}", name, cfg.sample_rate().0, cfg.channels(), cfg.sample_format());
+        let max_rms = Arc::new(Mutex::new(0.0f32));
+        let avg_sum = Arc::new(Mutex::new((0.0f64, 0u64)));
+        let hits = Arc::new(Mutex::new(0u64));
+        let chunks = Arc::new(Mutex::new(0u64));
+        let vad = Arc::new(Mutex::new(RoomVad::new()));
+        let ch = cfg.channels().max(1) as usize;
+        let mr = max_rms.clone();
+        let av = avg_sum.clone();
+        let ht = hits.clone();
+        let ck = chunks.clone();
+        let vd = vad.clone();
+        let err_fn = |e| println!("CPAL_ERR={}", e);
+        let stream = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => dev.build_input_stream(
+                &cfg.into(),
+                move |data: &[f32], _| {
+                    let mono: Vec<f32> = data.chunks(ch).map(|c| c.iter().sum::<f32>() / c.len().max(1) as f32).collect();
+                    let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+                    let (loud, _lvl) = vd.lock().unwrap().process_pcm_f32(&mono, true);
+                    let mut m = mr.lock().unwrap();
+                    if rms > *m { *m = rms; }
+                    let mut a = av.lock().unwrap();
+                    a.0 += rms as f64; a.1 += 1;
+                    if loud { *ht.lock().unwrap() += 1; }
+                    *ck.lock().unwrap() += 1;
+                },
+                err_fn,
+                None,
+            ).unwrap(),
+            cpal::SampleFormat::I16 => dev.build_input_stream(
+                &cfg.into(),
+                move |data: &[i16], _| {
+                    let mono: Vec<f32> = data.chunks(ch).map(|c| c.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / c.len().max(1) as f32).collect();
+                    let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len().max(1) as f32).sqrt();
+                    let (loud, _lvl) = vd.lock().unwrap().process_pcm_f32(&mono, true);
+                    let mut m = mr.lock().unwrap();
+                    if rms > *m { *m = rms; }
+                    let mut a = av.lock().unwrap();
+                    a.0 += rms as f64; a.1 += 1;
+                    if loud { *ht.lock().unwrap() += 1; }
+                    *ck.lock().unwrap() += 1;
+                },
+                err_fn,
+                None,
+            ).unwrap(),
+            other => panic!("Unsupported fmt: {:?}", other),
+        };
+        stream.play().unwrap();
+        std::thread::sleep(Duration::from_millis(2000));
+        drop(stream);
+        let (sum, n) = *avg_sum.lock().unwrap();
+        let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+        println!(
+            "PROBE_STATS chunks={} avg_rms={:.6} max_rms={:.6} vad_loud_hits={}",
+            *chunks.lock().unwrap(), avg, *max_rms.lock().unwrap(), *hits.lock().unwrap()
+        );
     }
 }

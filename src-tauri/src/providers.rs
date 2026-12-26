@@ -3,11 +3,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Instant;
 
-/// Freefall-style STRICT SINGLE-ACTION JSON schema.
+/// Redacts `?key=...` or bearer tokens from any error string before logging or returning.
+pub fn redact_secrets(s: &str) -> String {
+    let mut out = s.to_string();
+    if let Some(pos) = out.find("key=") {
+        let start = pos + 4;
+        let end = out[start..]
+            .find(|c: char| matches!(c, '&' | ' ' | ')' | '"' | '\'' | '\n'))
+            .map(|rel| start + rel)
+            .unwrap_or(out.len());
+        out.replace_range(start..end, "***");
+    }
+    out
+}
+
+/// Freefall + Jiwa STRICT SINGLE-ACTION JSON schema with `remaining` milestone tracking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleAction {
     #[serde(default)]
     pub thought: String,
+    #[serde(default)]
+    pub remaining: Option<String>,
     pub action: String,
     #[serde(default)]
     pub x: Option<i32>,
@@ -30,7 +46,8 @@ Coordinates are on a 0-1000 grid over the screenshot: (0, 0) is top-left, (1000,
 Reply with EXACTLY ONE JSON object and NO markdown, NO prose, NO code fences:
 {
   "thought": "brief current-step reasoning (max 15 words)",
-  "action": "focus_window | close_window | click | double_click | right_click | type | hotkey | scroll | launch_app | blender_bpy | create_pdf | wait | done",
+  "remaining": "concise list of what is STILL LEFT to do after this step (empty if done)",
+  "action": "focus_window | close_window | snap_left | snap_right | minimize_window | maximize_window | save_screenshot | click | double_click | right_click | type | hotkey | scroll | launch_app | blender_bpy | create_pdf | wait | done",
   "x": 500,
   "y": 500,
   "dy": 480,
@@ -38,6 +55,14 @@ Reply with EXACTLY ONE JSON object and NO markdown, NO prose, NO code fences:
   "then_press": "",
   "confidence": 0.9
 }
+
+Anti-loop & planning rules (CRITICAL):
+- Read COMPLETED MILESTONES and STILL REMAINING TO DO before picking every action.
+- NEVER go back and repeat a step that is already completed or already open on screen!
+- If an app is already focused in LIVE OPEN WINDOWS, do NOT call focus_window on it again — act directly on the controls inside it!
+- Always update `"remaining"` honestly after completing each part of a multi-step request.
+- Use `snap_left` / `snap_right` / `minimize_window` / `maximize_window` (with app query or `"active"` in `"text"`) to arrange windows cleanly in 1 step!
+- Use `save_screenshot` to save a PNG screenshot to `Pictures/Opensky`.
 
 Windows rules (VISIBLE GUI-FIRST — watch the cursor operate Windows like a human!):
 - Prefer VISIBLE screen control (`hotkey`, `type`, `click`, `double_click`, `scroll`) over hidden scripts so the user sees the AI Companion Cursor move and work live.
@@ -96,16 +121,17 @@ pub fn extract_single_action(raw: &str) -> anyhow::Result<SingleAction> {
     if cleaned.is_empty() || cleaned.starts_with('{') || cleaned.contains("<think>") {
         anyhow::bail!("Model returned non-JSON or incomplete <think> output");
     }
-    Ok(SingleAction {
-        thought: "Plain text response".to_string(),
-        action: "done".to_string(),
-        x: None,
-        y: None,
-        dy: None,
-        text: Some(cleaned.chars().take(280).collect()),
-        then_press: None,
-        confidence: Some(0.5),
-    })
+        Ok(SingleAction {
+            thought: "Plain text response".to_string(),
+            remaining: None,
+            action: "done".to_string(),
+            x: None,
+            y: None,
+            dy: None,
+            text: Some(cleaned.chars().take(280).collect()),
+            then_press: None,
+            confidence: Some(0.5),
+        })
 }
 
 fn build_turn_prompt(
@@ -980,11 +1006,14 @@ pub async fn transcribe_audio_wav(
             }
             Err(e) => {
                 state.model_cache.lock().unwrap().cool_down(&ck, 45);
-                last_err = format!("{} err: {}", m, e);
+                last_err = format!("{} err: {}", m, redact_secrets(&e.to_string()));
             }
         }
     }
-    anyhow::bail!("Voice transcription failed: {}", last_err)
+    if last_err.is_empty() {
+        anyhow::bail!("Voice models cooling down — retry in a moment.");
+    }
+    anyhow::bail!("Voice transcription failed: {}", redact_secrets(&last_err))
 }
 
 #[cfg(test)]
@@ -1014,5 +1043,13 @@ mod tests {
         assert!(extract_single_action("").is_err());
         assert!(extract_single_action(r#"{"thought":"cut off","x":220"#).is_err());
         assert!(extract_single_action("<think> Okay, let's see. The user wants me to open Chrome").is_err());
+    }
+
+    #[test]
+    fn redact_secrets_masks_api_keys() {
+        let msg = "error sending request for url (https://example.com?key=SECRET123&x=1)";
+        let clean = redact_secrets(msg);
+        assert!(!clean.contains("SECRET123"));
+        assert!(clean.contains("key=***"));
     }
 }

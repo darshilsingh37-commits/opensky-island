@@ -324,6 +324,7 @@ pub struct AppState {
     pub last_model_used: Arc<Mutex<String>>,
     pub interactive_bounds: Arc<Mutex<(f64, f64, bool)>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub memory: Arc<Mutex<crate::task_session::ContextMemory>>,
 }
 
 impl AppState {
@@ -363,6 +364,7 @@ impl AppState {
             last_model_used: Arc::new(Mutex::new("Auto".to_string())),
             interactive_bounds: Arc::new(Mutex::new((164.0, 44.0, false))),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            memory: Arc::new(Mutex::new(crate::task_session::ContextMemory::default())),
         }
     }
 

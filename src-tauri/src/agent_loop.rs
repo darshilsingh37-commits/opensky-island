@@ -1,6 +1,6 @@
 use crate::app_bridge::{
     close_window_by_query, focus_window_by_query, focus_window_hwnd, list_open_windows,
-    open_pdf_viewer, run_blender_script,
+    open_pdf_viewer, run_blender_script, save_screenshot_png, set_window_state, snap_window,
 };
 use crate::executor::{
     execute_chord, execute_click, execute_fast_command, execute_script, execute_scroll,
@@ -63,7 +63,40 @@ pub async fn run_task_session(app: AppHandle, state: Arc<AppState>, goal: String
     }
     state.cancel_flag.store(false, Ordering::SeqCst);
 
-    // Fresh isolated TaskSession
+    // Jiwa-style Context Memory quick commands ("last command", "previous app", "resume task")
+    let low_cmd = trimmed.to_lowercase();
+    let trimmed = if matches!(low_cmd.as_str(), "resume task" | "resume plan" | "baaki kaam karo" | "continue task") {
+        let mem = state.memory.lock().unwrap();
+        if let Some(goal) = mem.incomplete_goal.clone() {
+            let rem = mem.incomplete_remaining.clone().unwrap_or_default();
+            if rem.is_empty() {
+                goal
+            } else {
+                format!("Resume and finish: {} (Still remaining: {})", goal, rem)
+            }
+        } else {
+            trimmed
+        }
+    } else if matches!(low_cmd.as_str(), "last command" | "what did i ask" | "pichli command") {
+        let msg = state.memory.lock().unwrap().last_command.clone()
+            .map(|c| format!("Last command: \"{}\"", c))
+            .unwrap_or_else(|| "No previous command remembered yet.".to_string());
+        emit_log(&app, LogStatus::Done, "Memory", msg.clone());
+        emit_phase(&app, "done", &msg);
+        state.running.store(false, Ordering::SeqCst);
+        return;
+    } else if matches!(low_cmd.as_str(), "previous app" | "open previous app" | "wahi app kholo") {
+        if let Some(app_name) = state.memory.lock().unwrap().last_app.clone() {
+            format!("focus {}", app_name)
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    state.memory.lock().unwrap().record_command(&trimmed);
+
+    // Fresh isolated TaskSession with milestone & remaining-goal tracking
     let mut session = TaskSession::new(trimmed.clone());
     let settings = state.settings.lock().unwrap().clone();
 
@@ -217,7 +250,8 @@ pub async fn run_task_session(app: AppHandle, state: Arc<AppState>, goal: String
             break;
         }
 
-        // Emit thought + failover badge for Dynamic Island
+        // Emit thought + remaining milestone + failover badge for Dynamic Island
+        session.update_remaining(act.remaining.as_deref());
         let thought = if act.thought.trim().is_empty() {
             act.action.clone()
         } else {
@@ -230,13 +264,18 @@ pub async fn run_task_session(app: AppHandle, state: Arc<AppState>, goal: String
             &app,
             LogStatus::Thinking,
             format!("Step {} · {}", step_num, used_model),
-            thought.clone(),
+            if !session.remaining_goal.is_empty() && session.remaining_goal != session.goal && act.action != "done" {
+                format!("{} · Next: {}", thought, session.remaining_goal)
+            } else {
+                thought.clone()
+            },
         );
 
         // Done?
         if act.action == "done" {
             let reply = act.text.clone().unwrap_or_else(|| "Done.".to_string());
             session.status = TaskStatus::Completed;
+            state.memory.lock().unwrap().clear_incomplete();
             emit_log(&app, LogStatus::Done, "Completed", reply.clone());
             emit_phase(&app, "done", &reply);
             break;
@@ -335,21 +374,31 @@ pub async fn run_task_session(app: AppHandle, state: Arc<AppState>, goal: String
         );
         let exec_res: anyhow::Result<String> = match act.action.as_str() {
             "focus_window" => {
+                let q = act.text.as_deref().unwrap_or("");
                 if settings.companion_cursor {
                     show_companion_cursor(
                         &app,
                         default_cursor.0,
                         default_cursor.1,
-                        &format!("Switching to {}", act.text.as_deref().unwrap_or("")),
+                        &format!("Switching to {}", q),
                         &settings.cursor_color,
                         false,
                         false,
                     )
                     .await;
                 }
-                focus_window_by_query(act.text.as_deref().unwrap_or(""))
+                let r = focus_window_by_query(q);
+                if r.is_ok() {
+                    state.memory.lock().unwrap().record_app(q);
+                }
+                r
             }
             "close_window" => close_window_by_query(act.text.as_deref().unwrap_or("")),
+            "snap_left" => snap_window(act.text.as_deref().unwrap_or("active"), "left"),
+            "snap_right" => snap_window(act.text.as_deref().unwrap_or("active"), "right"),
+            "minimize_window" => set_window_state(act.text.as_deref().unwrap_or("active"), false),
+            "maximize_window" => set_window_state(act.text.as_deref().unwrap_or("active"), true),
+            "save_screenshot" => save_screenshot_png(),
             "click" | "double_click" | "right_click" => {
                 let (sx, sy) = screen_pos.unwrap_or(default_cursor);
                 if settings.companion_cursor {
@@ -557,6 +606,11 @@ pub async fn run_task_session(app: AppHandle, state: Arc<AppState>, goal: String
             feedback,
             screen_changed,
         });
+    }
+
+    // Save incomplete task for Jiwa-style "resume task" / "baaki kaam karo"
+    if !matches!(session.status, TaskStatus::Completed) && !session.remaining_goal.trim().is_empty() {
+        state.memory.lock().unwrap().record_incomplete(&session.goal, &session.remaining_goal);
     }
 
     // HARD CLEANUP: destroy session state & hide companion cursor

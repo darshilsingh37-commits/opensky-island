@@ -1,6 +1,7 @@
 use crate::app_bridge::{
     close_window_by_query, find_executable, focus_window_by_query, open_pdf_viewer,
-    run_blender_script, set_clipboard_text, shell_execute_open,
+    run_blender_script, save_screenshot_png, set_clipboard_text, set_window_state,
+    shell_execute_open, snap_window,
 };
 use crate::fast_lane::FastCommand;
 use crate::state::{ReticleEvent, ReviewMode};
@@ -334,6 +335,10 @@ pub fn execute_fast_command(cmd: &FastCommand) -> anyhow::Result<String> {
         }
         FastCommand::FocusWindow { query } => focus_window_by_query(query),
         FastCommand::CloseWindow { query } => close_window_by_query(query),
+        FastCommand::SnapWindow { query, side } => snap_window(query, side),
+        FastCommand::MinimizeWindow { query } => set_window_state(query, false),
+        FastCommand::MaximizeWindow { query } => set_window_state(query, true),
+        FastCommand::SaveScreenshot => save_screenshot_png(),
         FastCommand::Scroll { dy } => {
             execute_scroll(*dy)?;
             Ok(if *dy > 0 {

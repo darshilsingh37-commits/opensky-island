@@ -411,9 +411,10 @@ export const FloatingSettingsPopover: React.FC<FloatingSettingsPopoverProps> = (
               </select>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-[10.5px] leading-relaxed text-white/60">
-              <strong className="text-white/90">Tier 1 Fast-Lane (&lt;50ms):</strong> Try{" "}
-              <em>“scroll down”</em>, <em>“volume up”</em>, <em>“play / pause”</em>,{" "}
-              <em>“next song”</em>, <em>“open blender”</em>, <em>“open calculator”</em>.
+              <strong className="text-white/90">Jiwa-Style Fast Commands (&lt;30ms):</strong> Try{" "}
+              <em>“snap chrome left”</em>, <em>“chrome aur notepad side by side laga do”</em>,{" "}
+              <em>“screenshot lo”</em>, <em>“neeche scroll karo”</em>, <em>“aawaz badhao”</em>,{" "}
+              <em>“previous app”</em>, or <em>“resume task”</em>.
               <br />
               <strong className="text-white/90">Kill Switch:</strong> Tap{" "}
               <code>Esc</code> once to pause, or double-tap <code>Esc</code> to abort immediately.

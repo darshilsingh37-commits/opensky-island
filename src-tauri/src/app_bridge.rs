@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -14,9 +14,10 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE,
-    SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MoveWindow, PostMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, SPI_GETWORKAREA, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WS_EX_NOACTIVATE,
 };
 
 #[cfg(target_os = "windows")]
@@ -211,6 +212,89 @@ pub fn close_window_by_query(query: &str) -> anyhow::Result<String> {
         }
     }
     Ok(format!("Closed window: {}", win.title))
+}
+
+fn resolve_target_hwnd(query: &str) -> anyhow::Result<(isize, String)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || matches!(q.as_str(), "active" | "current" | "this" | "foreground") {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                let len = GetWindowTextLengthW(fg);
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let n = GetWindowTextW(fg, buf.as_mut_ptr(), len + 1);
+                let title = if n > 0 {
+                    String::from_utf16_lossy(&buf[..n as usize])
+                } else {
+                    "Active Window".to_string()
+                };
+                return Ok((fg as isize, title));
+            }
+        }
+        anyhow::bail!("No active foreground window found");
+    }
+    let Some(win) = find_matching_window(query) else {
+        anyhow::bail!("No open window matched '{}'", query);
+    };
+    Ok((win.hwnd, win.title))
+}
+
+/// Jiwa-style exact work-area window snapping (`snap_left` / `snap_right`).
+/// Works even in background without stealing focus!
+pub fn snap_window(query: &str, side: &str) -> anyhow::Result<String> {
+    let (hwnd_raw, title) = resolve_target_hwnd(query)?;
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+        let work_w = (work.right - work.left).max(400);
+        let work_h = (work.bottom - work.top).max(300);
+        let half = work_w / 2;
+        let (x, w) = if side == "right" {
+            (work.left + half, work_w - half)
+        } else {
+            (work.left, half)
+        };
+        ShowWindow(hwnd, SW_RESTORE);
+        MoveWindow(hwnd, x, work.top, w, work_h, 1);
+    }
+    Ok(format!("Snapped '{}' {}", title, side))
+}
+
+/// Native Win32 minimize/maximize by window query (supports `"active"`).
+pub fn set_window_state(query: &str, maximize: bool) -> anyhow::Result<String> {
+    let (hwnd_raw, title) = resolve_target_hwnd(query)?;
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let cmd = if maximize { SW_MAXIMIZE } else { SW_MINIMIZE };
+        ShowWindow(hwnd_raw as HWND, cmd);
+    }
+    Ok(format!("{} '{}'", if maximize { "Maximized" } else { "Minimized" }, title))
+}
+
+/// Saves a full primary-monitor PNG screenshot into `Pictures/Opensky` (Jiwa `"Screenshot lo"`).
+pub fn save_screenshot_png() -> anyhow::Result<String> {
+    use xcap::Monitor;
+    let monitors = Monitor::all()?;
+    let monitor = monitors
+        .iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())
+        .ok_or_else(|| anyhow::anyhow!("No monitor detected"))?;
+    let raw = monitor.capture_image()?;
+    let dir = dirs::picture_dir()
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("Opensky");
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("screenshot-{}.png", ts));
+    raw.save(&path)?;
+    Ok(format!("Saved screenshot: {}", path.display()))
 }
 
 /// Launches an app, executable path, or `https://` URL via native `ShellExecuteW`.
